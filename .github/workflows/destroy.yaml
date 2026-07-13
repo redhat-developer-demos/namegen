@@ -1,0 +1,62 @@
+name: EKS Cloud Infrastructure Destroy
+
+on:
+  workflow_dispatch: # הפעלה ידנית מהאתר
+  schedule:
+    - cron: '0 22 * * *' 
+
+jobs:
+  terraform-destroy:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Update Kubeconfig for EKS
+      run: |
+        aws configure set default.region us-east-1
+        aws eks update-kubeconfig --name namegen-cluster --region us-east-1
+      continue-on-error: true 
+
+    - name: Clean Kubernetes Resources
+      run: |
+        kubectl delete -f kubernetes/ --timeout=60s
+      continue-on-error: true 
+
+    - name: Force Delete EKS Cluster via CLI
+      run: |
+        echo "מתחיל מחיקה כפויה של הקלאסטר דרך ה-CLI..."
+        aws eks delete-cluster --name namegen-cluster --region us-east-1 || echo "הקלאסטר כבר נמחק."
+        echo "ממתין 60 שניות לשחרור משאבים..."
+        sleep 60
+      continue-on-error: true
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+
+    - name: Terraform Init
+      run: terraform init
+      working-directory: ./terraform
+
+    - name: Terraform Destroy
+      run: terraform destroy -auto-approve
+      working-directory: ./terraform
+
+    - name: Force Clean Remaining IAM Roles
+      run: |
+        for role in $(aws iam list-roles --query "Roles[?contains(RoleName, 'namegen')].RoleName" --output text); do
+          echo "מוחק פוליסיס מחוברים עבור ה-Role: $role"
+          for policy in $(aws iam list-attached-role-policies --role-name "$role" --query "AttachedPolicies[].PolicyArn" --output text); do
+            aws iam detach-role-policy --role-name "$role" --policy-arn "$policy"
+          done
+          echo "מוחק את ה-Role: $role"
+          aws iam delete-role --role-name "$role"
+        done
+      continue-on-error: true
